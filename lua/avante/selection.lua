@@ -126,104 +126,118 @@ function Selection:submit_input(input)
     return
   end
   local code_lines = api.nvim_buf_get_lines(self.code_bufnr, 0, -1, false)
-  local code_content = table.concat(code_lines, "\n")
 
-  local full_response = ""
   local start_line = self.selection.range.start.lnum
   local finish_line = self.selection.range.finish.lnum
 
   local original_first_line_indentation = Utils.get_indentation(code_lines[self.selection.range.start.lnum])
 
-  local need_prepend_indentation = false
-
   if self.prompt_input then self.prompt_input:start_spinner() end
 
-  ---@type AvanteLLMStartCallback
-  local function on_start(_) end
-
-  ---@type AvanteLLMChunkCallback
-  local function on_chunk(chunk)
-    full_response = full_response .. chunk
-    local response_lines_ = vim.split(full_response, "\n")
-    local response_lines = {}
-    local in_code_block = false
-    for _, line in ipairs(response_lines_) do
-      if line:match("^<code>") then
-        in_code_block = true
-        line = line:gsub("^<code>", ""):gsub("</code>.*$", "")
-        if line ~= "" then table.insert(response_lines, line) end
-      elseif line:match("</code>") then
-        in_code_block = false
-        line = line:gsub("</code>.*$", "")
-        if line ~= "" then table.insert(response_lines, line) end
-      elseif in_code_block then
-        table.insert(response_lines, line)
-      end
-    end
-    if #response_lines == 1 then
-      local first_line = response_lines[1]
-      local first_line_indentation = Utils.get_indentation(first_line)
-      need_prepend_indentation = first_line_indentation ~= original_first_line_indentation
-    end
-    if need_prepend_indentation then
-      for i, line in ipairs(response_lines) do
-        response_lines[i] = original_first_line_indentation .. line
-      end
-    end
-    pcall(function() api.nvim_buf_set_lines(self.code_bufnr, start_line - 1, finish_line, true, response_lines) end)
-    finish_line = start_line + #response_lines - 1
-  end
-
-  ---@type AvanteLLMStopCallback
-  local function on_stop(stop_opts)
-    if stop_opts.error then
-      -- NOTE: in Ubuntu 22.04+ you will see this ignorable error from ~/.local/share/nvim/lazy/avante.nvim/lua/avante/llm.lua `on_error = function(err)`, check to avoid showing this error.
-      if type(stop_opts.error) == "table" and stop_opts.error.exit == nil and stop_opts.error.stderr == "{}" then
-        return
-      end
-      Utils.error(
-        "Error occurred while processing the response: " .. vim.inspect(stop_opts.error),
-        { once = true, title = "Avante" }
-      )
-      return
-    end
-    if self.prompt_input then self.prompt_input:stop_spinner() end
-    vim.defer_fn(function() self:close_editing_input() end, 0)
-    Utils.debug("full response:", full_response)
-  end
-
+  -- Build the prompt for claude command
   local filetype = api.nvim_get_option_value("filetype", { buf = self.code_bufnr })
-  local file_ext = api.nvim_buf_get_name(self.code_bufnr):match("^.+%.(.+)$")
+  local selected_code = self.selection.content
 
-  local mentions = Utils.extract_mentions(input)
-  input = mentions.new_content
-  local project_context = mentions.enable_project_context and RepoMap.get_repo_map(file_ext) or nil
+  local prompt = string.format([[
+Your task is to modify the provided %s code according to the user's request. Follow these instructions precisely:
 
-  local diagnostics = Utils.lsp.get_current_selection_diagnostics(self.code_bufnr, self.selection)
+1. The code you return must be wrapped in <code></code>, and cannot contain any other code.
 
-  ---@type AvanteSelectedCode | nil
-  local selected_code = nil
+2. *DO NOT* include three backticks: ``` in your suggestion! Treat the suggested code AS IS.
 
-  if self.selection then
-    selected_code = {
-      content = self.selection.content,
-      file_type = self.selection.filetype,
-      path = self.selection.filepath,
-    }
-  end
+3. *DO NOT* include any explanations, comments, or line numbers in your response.
 
-  Llm.stream({
-    ask = true,
-    project_context = vim.json.encode(project_context),
-    diagnostics = vim.json.encode(diagnostics),
-    selected_files = { { content = code_content, file_type = filetype, path = "" } },
-    code_lang = filetype,
-    selected_code = selected_code,
-    instructions = input,
-    mode = "editing",
-    on_start = on_start,
-    on_chunk = on_chunk,
-    on_stop = on_stop,
+4. Ensure the returned code is complete and can be directly used as a replacement for the original code.
+
+5. Preserve the original structure, indentation, and formatting of the code as much as possible.
+
+6. *DO NOT* omit any parts of the code, even if they are unchanged.
+
+7. Maintain the *SAME INDENTATION* in the returned code as in the source code
+
+8. *ONLY* return the new code snippets to be updated, *DO NOT* return the entire file content.
+
+Remember that Your response SHOULD CONTAIN ONLY THE MODIFIED CODE to be used as DIRECT REPLACEMENT to the original file.
+
+User code:
+```%s
+%s
+```
+
+User request: %s
+]], filetype, filetype, selected_code, input)
+
+  -- Execute claude command
+  local claude_cmd = string.format('echo %s | claude -p --output-format json', vim.fn.shellescape(prompt))
+  vim.fn.jobstart(claude_cmd, {
+    stdout_buffered = true,
+    stderr_buffered = true,
+    on_stdout = function(_, data)
+      if data and #data > 0 then
+        local output = table.concat(data, "\n")
+
+        -- Try to parse JSON response
+        local success, json_response = pcall(vim.json.decode, output)
+        if not success then
+          Utils.error("Failed to parse claude response as JSON", { once = true, title = "Avante" })
+          if self.prompt_input then self.prompt_input:stop_spinner() end
+          vim.defer_fn(function() self:close_editing_input() end, 0)
+          return
+        end
+
+        -- Extract content from JSON response (adjust based on claude's JSON structure)
+        local response_content = json_response.result
+
+        -- Extract code from <code></code> tags
+        local response_lines = {}
+        local in_code_block = false
+        for _, line in ipairs(vim.split(response_content, "\n")) do
+          if line:match("^<code>") then
+            in_code_block = true
+            line = line:gsub("^<code>", ""):gsub("</code>.*$", "")
+            if line ~= "" then table.insert(response_lines, line) end
+          elseif line:match("</code>") then
+            in_code_block = false
+            line = line:gsub("</code>.*$", "")
+            if line ~= "" then table.insert(response_lines, line) end
+          elseif in_code_block then
+            table.insert(response_lines, line)
+          end
+        end
+
+        -- Apply indentation matching
+        local need_prepend_indentation = false
+        if #response_lines == 1 then
+          local first_line = response_lines[1]
+          local first_line_indentation = Utils.get_indentation(first_line)
+          need_prepend_indentation = first_line_indentation ~= original_first_line_indentation
+        end
+        if need_prepend_indentation then
+          for i, line in ipairs(response_lines) do
+            response_lines[i] = original_first_line_indentation .. line
+          end
+        end
+
+        -- Update the buffer
+        pcall(function()
+          api.nvim_buf_set_lines(self.code_bufnr, start_line - 1, finish_line, true, response_lines)
+        end)
+      end
+    end,
+    on_stderr = function(_, data)
+      if data and #data > 0 then
+        local error_msg = table.concat(data, "\n")
+        Utils.error("Claude command error: " .. error_msg, { once = true, title = "Avante" })
+      end
+    end,
+    on_exit = function(_, exit_code)
+      if self.prompt_input then self.prompt_input:stop_spinner() end
+      vim.defer_fn(function() self:close_editing_input() end, 0)
+
+      if exit_code ~= 0 then
+        Utils.error("Claude command failed with exit code: " .. exit_code, { once = true, title = "Avante" })
+      end
+    end,
   })
 end
 
@@ -233,10 +247,10 @@ end
 function Selection:create_editing_input(request, line1, line2)
   self:close_editing_input()
 
-  if not vim.g.avante_login or vim.g.avante_login == false then
-    api.nvim_exec_autocmds("User", { pattern = Provider.env.REQUEST_LOGIN_PATTERN })
-    vim.g.avante_login = true
-  end
+  -- if not vim.g.avante_login or vim.g.avante_login == false then
+  --   api.nvim_exec_autocmds("User", { pattern = Provider.env.REQUEST_LOGIN_PATTERN })
+  --   vim.g.avante_login = true
+  -- end
 
   self.code_bufnr = api.nvim_get_current_buf()
   self.code_winid = api.nvim_get_current_win()
@@ -279,13 +293,13 @@ function Selection:create_editing_input(request, line1, line2)
   end
 
   self.selected_code_extmark_id =
-    api.nvim_buf_set_extmark(self.code_bufnr, SELECTED_CODE_NAMESPACE, start_row, start_col, {
-      hl_group = "Visual",
-      hl_mode = "combine",
-      end_row = end_row,
-      end_col = end_col,
-      priority = PRIORITY,
-    })
+      api.nvim_buf_set_extmark(self.code_bufnr, SELECTED_CODE_NAMESPACE, start_row, start_col, {
+        hl_group = "Visual",
+        hl_mode = "combine",
+        end_row = end_row,
+        end_col = end_col,
+        priority = PRIORITY,
+      })
 
   local prompt_input = PromptInput:new({
     default_value = request,
